@@ -2,13 +2,18 @@
 
 namespace Devdojo\Auth\Http\Controllers;
 
+use Devdojo\Auth\Events\UnverifiedAccountClaimed;
 use Devdojo\Auth\Models\SocialProvider;
 use Devdojo\Auth\Models\SocialProviderUser;
+use Illuminate\Auth\Events\Registered;
+use Illuminate\Auth\Events\Verified;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Config;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Request;
+use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Facades\Validator;
 use Laravel\Socialite\Facades\Socialite;
 
 class SocialController
@@ -19,7 +24,15 @@ class SocialController
     {
         $this->dynamicallySetSocialProviderCredentials($driver);
 
-        return Socialite::driver($driver)->redirect();
+        $provider = Socialite::driver($driver);
+        $scopes = config('devdojo.auth.providers.'.$driver.'.scopes');
+
+        // Only OAuth 2 providers have scopes, Socialite's default Twitter driver is OAuth 1.
+        if (! empty($scopes)) {
+            $provider->scopes((array) $scopes);
+        }
+
+        return $provider->redirect();
     }
 
     private function dynamicallySetSocialProviderCredentials($provider)
@@ -59,7 +72,11 @@ class SocialController
 
             Auth::login($providerUser->user);
 
-            return redirect()->to(config('devdojo.auth.settings.redirect_after_auth'));
+            // Honor url.intended — a funnel that parked a destination before
+            // sending the user through OAuth (e.g. a pending build's /launch)
+            // must survive the social round trip, exactly like a password
+            // login would. The configured redirect stays the fallback.
+            return redirect()->intended(config('devdojo.auth.settings.redirect_after_auth'));
         } catch (\Exception $e) {
             return redirect()->route('auth.login')->with('error', 'An error occurred during authentication. Please try again.');
         }
@@ -75,7 +92,23 @@ class SocialController
             return $providerUser;
         }
 
+        // Validate new accounts and provider links before writing either table.
+        // Existing linked identities above can still sign in if profile data changes.
+        Validator::make([
+            'name' => $socialiteUser->getName(),
+            'email' => $socialiteUser->getEmail(),
+        ], [
+            'name' => 'nullable|string|max:191',
+            'email' => 'required|string|email|max:191',
+        ])->validate();
+
         $user = app(config('auth.providers.users.model'))->where('email', $socialiteUser->getEmail())->first();
+
+        // If no existing user and registrations are disabled, reject the request
+        if (! $user && ! config('devdojo.auth.settings.registration_enabled', true)) {
+            return redirect()->route('auth.login')->with('error',
+                config('devdojo.auth.language.register.registrations_disabled', 'Registrations are currently disabled.'));
+        }
 
         if ($user) {
             $existingProvider = $user->socialProviders()->first();
@@ -86,19 +119,65 @@ class SocialController
         }
 
         return DB::transaction(function () use ($socialiteUser, $driver, $user) {
-            $user = $user ?? $this->createUser($socialiteUser);
+            $claimed = $user && is_null($user->email_verified_at);
 
-            return $this->createSocialProviderUser($user, $socialiteUser, $driver);
+            if ($claimed) {
+                $this->claimUnverifiedAccount($user);
+            }
+
+            $user = $user ?? $this->createUser($socialiteUser);
+            $providerUser = $this->createSocialProviderUser($user, $socialiteUser, $driver);
+
+            if ($claimed) {
+                event(new UnverifiedAccountClaimed($user, $driver));
+            }
+
+            return $providerUser;
         });
+    }
+
+    // Nobody proved they owned this address when the account was created, so drop the
+    // sign-in methods set up before. The owner can set a password through the reset flow.
+    private function claimUnverifiedAccount($user): void
+    {
+        $attributes = ['email_verified_at' => now(), 'password' => null, 'remember_token' => null];
+
+        $columns = Schema::connection($user->getConnectionName())->getColumnListing($user->getTable());
+        foreach (['two_factor_secret', 'two_factor_recovery_codes', 'two_factor_confirmed_at'] as $column) {
+            if (in_array($column, $columns)) {
+                $attributes[$column] = null;
+            }
+        }
+
+        $user->forceFill($attributes)->save();
+
+        // Only database sessions can be found per user. Clearing the remember token
+        // already ends "remember me" logins on every driver.
+        if (config('session.driver') === 'database') {
+            DB::connection(config('session.connection'))
+                ->table(config('session.table', 'sessions'))
+                ->where('user_id', $user->getKey())
+                ->delete();
+        }
+
+        event(new Verified($user));
     }
 
     private function createUser($socialiteUser)
     {
-        return app(config('auth.providers.users.model'))->create([
+        $user = app(config('auth.providers.users.model'))->create([
             'name' => $socialiteUser->getName(),
             'email' => $socialiteUser->getEmail(),
             'email_verified_at' => now(),
         ]);
+
+        // A social signup IS a registration — fire the framework event so
+        // Registered listeners (welcome emails, funnel persistence) run for
+        // this path too. The verification listener no-ops: the account is
+        // created pre-verified above.
+        event(new Registered($user));
+
+        return $user;
     }
 
     private function createSocialProviderUser($user, $socialiteUser, $driver)
